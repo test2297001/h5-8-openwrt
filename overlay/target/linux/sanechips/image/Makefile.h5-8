@@ -1,0 +1,10 @@
+define Device/zte_zxhn_h5_8
+  DEVICE_VENDOR := ZTE
+  DEVICE_MODEL := ZXHN H5-8
+  DEVICE_DTS := zx279128s-zte-zxhn-h5-8
+  # 无 Wi-Fi，去掉默认的 wpad
+  DEVICE_PACKAGES := -wpad-basic-mbedtls
+  IMAGES := sysupgrade.bin
+  IMAGE/sysupgrade.bin := sysupgrade-tar | append-metadata
+endef
+TARGET_DEVICES += zte_zxhn_h5_8
