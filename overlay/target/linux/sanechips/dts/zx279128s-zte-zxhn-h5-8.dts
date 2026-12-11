@@ -1,0 +1,290 @@
+// SPDX-License-Identifier: GPL-2.0-only OR BSD-2-Clause
+/*
+ * ZTE ZXHN H5-8: GPON ONU on the Sanechips ZX279128S, 512 MiB DDR,
+ * 256 MiB parallel (Denali) NAND, four integrated GbE LAN ports, no Wi-Fi.
+ */
+
+/dts-v1/;
+
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/interrupt-controller/arm-gic.h>
+
+#include "zte/zx279128s.dtsi"
+
+/ {
+	model = "ZTE ZXHN H5-8";
+	compatible = "zte,zxhn-h5-8", "zte,zx279128s";
+
+	aliases {
+		serial0 = &serial0;
+		serial1 = &serial1;
+	};
+
+	chosen {
+		stdout-path = "serial0:115200n8";
+	};
+
+	memory@40000000 {
+		device_type = "memory";
+		/* vendor cmdline: mem=512M */
+		reg = <0x40000000 0x20000000>;
+	};
+
+	reserved-memory {
+		#address-cells = <1>;
+		#size-cells = <1>;
+		ranges;
+
+		/* 原厂把顶部 38MiB 留给包处理器，避免 DMA 踩进去 */
+		pp@5da00000 {
+			reg = <0x5da00000 0x2600000>;
+			no-map;
+		};
+	};
+
+	/*
+	 * 三个 fixed-clock 供主线 denali_dt 使用（本 SoC 的 NAND 时钟常开，
+	 * 没有可引用的 clock provider）。取值照抄同 SoC、同 Denali 的 GM630
+	 * 参考实现：25 / 100 / 100 MHz，正好满足 denali_setup_interface() 的
+	 * mult_x = clk_x / clk 必须落在 4..6 的硬约束（100/25 = 4）。
+	 */
+	nand_clk: nand-clock {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <25000000>;
+	};
+
+	nand_x_clk: nand-x-clock {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <100000000>;
+	};
+
+	nand_ecc_clk: nand-ecc-clock {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <100000000>;
+	};
+};
+
+/*
+ * ZX279128S 的 L2C-310 存在"设备读 + 外层 cache 维护"死锁/读到旧值的
+ * 勘误，GM630 同 SoC 板卡也是靠这个属性打开序列化钩子（配套补丁 005 和
+ * CONFIG_CACHE_L2X0_IO_LOCK=y，基础树里已有）。
+ */
+&l2cc {
+	zte,l2c-io-read-lock;
+};
+
+/*
+ * reboot：SoC 的复位寄存器在 topcrm 基址 +0x44 的 bit0。
+ * dtsi 里的 topcrm 是 CLK_OF_DECLARE 类型的 clock provider，在被
+ * of_platform_populate() 之前就已经 OF_POPULATED，挂在它下面的 reboot
+ * 子节点永远不会变成 platform device；所以这里在同一个地址上再挂一个
+ * syscon+simple-mfd（GM630 同款做法），让 syscon-reboot 能绑定。
+ * 需要 CONFIG_POWER_RESET_SYSCON / CONFIG_MFD_SYSCON / CONFIG_REGMAP_MMIO。
+ */
+&{/soc} {
+	crm1: syscon@94000000 {
+		compatible = "syscon", "simple-mfd";
+		reg = <0x94000000 0x1000>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		reboot {
+			compatible = "syscon-reboot";
+			offset = <0x44>;
+			mask = <0x1>;
+			value = <0x1>;
+		};
+	};
+};
+
+/*
+ * 四个内部 GbE PHY，MDIO 0xa..0xd（与同平台板一致）。
+ * 全部作为 LAN；上行是 GPON，主线无驱动。
+ * MAC 先随机，等 NAND 的 parameter tags 分区接通后再取原厂 MAC。
+ */
+&gmac {
+	/* 同 SoC 的 GM630 用的是 SPI 36 + SPI 38 两路中断 */
+	interrupts = <GIC_SPI 36 IRQ_TYPE_LEVEL_HIGH>,
+		     <GIC_SPI 38 IRQ_TYPE_LEVEL_HIGH>;
+	status = "okay";
+};
+
+&gmac_port0 {
+	label = "lan1";
+	phy-handle = <&phy10>;
+	phy-mode = "internal";
+	status = "okay";
+};
+
+&gmac_port1 {
+	label = "lan2";
+	phy-handle = <&phy11>;
+	phy-mode = "internal";
+	status = "okay";
+};
+
+&gmac_port2 {
+	label = "lan3";
+	phy-handle = <&phy12>;
+	phy-mode = "internal";
+	status = "okay";
+};
+
+&gmac_port3 {
+	label = "lan4";
+	phy-handle = <&phy13>;
+	phy-mode = "internal";
+	status = "okay";
+};
+
+&gmac_port4 {
+	status = "disabled";
+};
+
+&mdio {
+	status = "okay";
+
+	phy10: ethernet-phy@a {
+		reg = <10>;
+	};
+
+	phy11: ethernet-phy@b {
+		reg = <11>;
+	};
+
+	phy12: ethernet-phy@c {
+		reg = <12>;
+	};
+
+	phy13: ethernet-phy@d {
+		reg = <13>;
+	};
+};
+
+&serial0 {
+	status = "okay";
+};
+
+/*
+ * 并行 Denali NAND（原厂 nand@00d80000，256MiB，2K page / 64B OOB /
+ * 128KiB block，4-bit BCH / 512B）。板卡拓扑与同 SoC 的 GM630 完全一致：
+ *   denali_reg @ 0x00d00000 (0x80000)
+ *   nand_data  @ 0x00d80000 (0x7c00000)
+ *   GIC_SPI 20 (nand) / 33 (dma)
+ * compatible 由 overlay 里的 030 补丁加入 denali_dt.c，ECC 参数（512 / 4）在
+ * 该补丁里指定，oob skip = 2。
+ *
+ * zte,poll-irq 是本地实测结论：这块板子的 GIC 不会把 NAND 中断投递到 CPU
+ * （INT_STATUS 已置位、INTR_EN/GLOBAL_INT_EN 已打开，但 ISR 从不运行），
+ * 所以用轮询 INTR_STATUS 的方式，与 U-Boot 的做法一致。
+ *
+ * 分区只暴露我们用得到的区域；0x04200000..0x06000000 之间的原厂分区
+ * （others/parameter tags/usercfg/middleware/wlan/phoneapp*）刻意不创建，
+ * 其中 0x04200000 是 zxic_boot 的 BootImageNum 启动记录，绝不能碰。
+ * 已知坏块在 0x0c000000/0x0c020000，位于 rootfs_data 之外。
+ *
+ * 注意：zte/zx279128s.dtsi 里的 soc 节点没有标签（写的是 `soc {`），
+ * 所以这里必须用路径引用 `&{/soc}`，用 `&soc` 会让 dtc 报
+ * "undefined node label 'soc'" 并中断镜像生成。
+ */
+&{/soc} {
+	nand: nand@d80000 {
+		compatible = "zxic,zx-denali-nand", "denali,denali-nand-dt";
+		reg = <0x00d00000 0x00080000>,	/* denali_reg */
+		      <0x00d80000 0x07c00000>;	/* nand_data */
+		reg-names = "denali_reg", "nand_data";
+		interrupts = <GIC_SPI 20 IRQ_TYPE_LEVEL_HIGH>,
+			     <GIC_SPI 33 IRQ_TYPE_LEVEL_HIGH>;
+		clocks = <&nand_clk>, <&nand_x_clk>, <&nand_ecc_clk>;
+		clock-names = "nand", "nand_x", "ecc";
+		zte,poll-irq;
+		#address-cells = <1>;
+		#size-cells = <1>;
+		status = "okay";
+
+		/*
+		 * 主线 denali_dt 把每个子节点当作一个 NAND die（reg = bank 号），
+		 * 分区必须挂在 die 下面；原厂节点没有子节点，是厂商私有驱动扫描的。
+		 */
+		nand@0 {
+			reg = <0>;
+			#address-cells = <1>;
+			#size-cells = <1>;
+			nand-ecc-step-size = <512>;
+			nand-ecc-strength = <4>;
+
+			partitions {
+				compatible = "fixed-partitions";
+				#address-cells = <1>;
+				#size-cells = <1>;
+
+				partition@0 {
+					label = "u-boot";
+					reg = <0x00000000 0x00200000>;
+					read-only;
+				};
+
+				partition@200000 {
+					label = "kernel0";
+					reg = <0x00200000 0x02000000>;
+					read-only;
+				};
+
+				partition@2200000 {
+					label = "kernel1";
+					reg = <0x02200000 0x02000000>;
+					read-only;
+				};
+
+				/* 不在 DTS 里设 read-only：squashfs 本身只读，
+				 * 但首次要从 initramfs 擦写这个分区写入镜像。 */
+				partition@6000000 {
+					label = "rootfs";
+					reg = <0x06000000 0x01e00000>;
+				};
+			};
+		};
+	};
+
+	/*
+	 * 外置 rootfs 方案（与 Denali 攻坚并行）：H5-8 原厂 DTB 里两个 USB host
+	 * 都是 status="okay"（H3600 反而全 disabled），说明硬件已启用 USB。
+	 * 只要 U-Boot 能读 NAND 拿内核+DTB（已实证），内核把 root 挂到 USB 盘
+	 * 就能完全绕开 NAND 驱动。
+	 *
+	 * usb0 = dwc2（USB2 OTG，@0x09000000）。原厂列出 SPI 34/36/44/48 四个中断，
+	 * 主线 snps,dwc2 取 platform_get_irq(0)=34；若实测中断不到，改试 44。
+	 * usb1 = dwc3（USB3，@0x09100000），子控制器中断 SPI 50（与 H3600 一致）。
+	 */
+	usb0: usb@9000000 {
+		compatible = "zte,zx279127-dwc2", "snps,dwc2";
+		reg = <0x09000000 0x10000>;
+		interrupts = <GIC_SPI 34 IRQ_TYPE_LEVEL_HIGH>,
+			     <GIC_SPI 36 IRQ_TYPE_LEVEL_HIGH>,
+			     <GIC_SPI 44 IRQ_TYPE_LEVEL_HIGH>,
+			     <GIC_SPI 48 IRQ_TYPE_LEVEL_HIGH>;
+		dr_mode = "host";
+		/* dwc2 读 GSNPSID=0：USB 时钟门控未开，暂禁用以避免无谓报错。 */
+		status = "disabled";
+	};
+
+};
+
+/*
+ * dwc3：dtsi 已定义 usb: usb@9100000，并配好主线 topcrm 的
+ * ref/bus_early/suspend 时钟（USB_REF=21/ACLK=19/SUSPEND=20，主线均已支持）
+ * 和 USB 复位。这里只把 compatible 换成主线 snps,dwc3 并启用，
+ * clocks/resets/interrupts 由 dtsi 保留。
+ */
+/*
+ * dwc3 暂时禁用：启用后 probe 访问 0x09100000 寄存器直接 imprecise external
+ * abort → kernel panic（总线时钟未开）。待 topcrm 的 USB 时钟位在 U-Boot 里
+ * 核实后再启用。dtsi 已定义 usb: usb@9100000（含 topcrm 时钟/复位）。
+ */
+&usb {
+	compatible = "snps,dwc3";
+	status = "disabled";
+};
