@@ -1,0 +1,92 @@
+--- a/drivers/mtd/nand/raw/denali.c
++++ b/drivers/mtd/nand/raw/denali.c
+@@ -9,6 +9,7 @@
+ 
+ #include <linux/bitfield.h>
+ #include <linux/completion.h>
++#include <linux/delay.h>
+ #include <linux/dma-mapping.h>
+ #include <linux/interrupt.h>
+ #include <linux/io.h>
+@@ -167,6 +168,29 @@
+ {
+ 	unsigned long time_left, flags;
+ 	u32 irq_status;
++	int bank, retry;
++
++	/*
++	 * Some ZTE boards do not get the Denali interrupt routed through the
++	 * GIC (the controller sets INTR_STATUS but no ISR ever runs).  U-Boot
++	 * polls the same register, which is why it can drive this NAND.
++	 */
++	if (denali->caps & DENALI_CAP_POLL_IRQ) {
++		bank = denali->active_bank;
++		for (retry = 0; retry < 200000; retry++) {
++			irq_status = ioread32(denali->reg + INTR_STATUS(bank));
++			if (irq_status & irq_mask) {
++				denali_clear_irq(denali, bank, irq_status);
++				return irq_status;
++			}
++			udelay(5);
++		}
++		dev_err(denali->dev,
++			"timeout polling irq 0x%x (bank%d INTR_STATUS=0x%x)\n",
++			irq_mask, bank,
++			ioread32(denali->reg + INTR_STATUS(bank)));
++		return 0;
++	}
+ 
+ 	spin_lock_irqsave(&denali->irq_lock, flags);
+ 
+@@ -1594,14 +1618,20 @@
+ 
+ 	denali_clear_irq_all(denali);
+ 
+-	ret = devm_request_irq(denali->dev, denali->irq, denali_isr,
+-			       IRQF_SHARED, DENALI_NAND_NAME, denali);
+-	if (ret) {
+-		dev_err(denali->dev, "Unable to request IRQ\n");
+-		return ret;
+-	}
+-
+-	denali_enable_irq(denali);
++	if (denali->caps & DENALI_CAP_POLL_IRQ) {
++		/* No handler is registered, so keep the IRQ line masked off. */
++		denali_disable_irq(denali);
++		dev_info(denali->dev, "denali: poll mode (no NAND IRQ from GIC)\n");
++	} else {
++		ret = devm_request_irq(denali->dev, denali->irq, denali_isr,
++				       IRQF_SHARED, DENALI_NAND_NAME, denali);
++		if (ret) {
++			dev_err(denali->dev, "Unable to request IRQ\n");
++			return ret;
++		}
++
++		denali_enable_irq(denali);
++	}
+ 
+ 	return 0;
+ }
+--- a/drivers/mtd/nand/raw/denali.h
++++ b/drivers/mtd/nand/raw/denali.h
+@@ -396,6 +396,7 @@
+ #define DENALI_CAP_NO_DMA			BIT(2)
+ #define DENALI_CAP_READ_ONLY			BIT(3)
+ #define DENALI_CAP_ZTE_AUTO_ECC			BIT(4)
++#define DENALI_CAP_POLL_IRQ			BIT(5)
+ 
+ int denali_calc_ecc_bytes(int step_size, int strength);
+ int denali_chip_init(struct denali_controller *denali,
+--- a/drivers/mtd/nand/raw/denali_dt.c
++++ b/drivers/mtd/nand/raw/denali_dt.c
+@@ -245,6 +245,10 @@
+ 	    of_property_read_bool(dev->of_node, "bbt-use-ram"))
+ 		denali->caps |= DENALI_CAP_READ_ONLY;
+ 
++	/* Board cannot get the NAND IRQ through its GIC, poll instead. */
++	if (of_property_read_bool(dev->of_node, "zte,poll-irq"))
++		denali->caps |= DENALI_CAP_POLL_IRQ;
++
+ 	denali->dev = dev;
+ 	if (denali->caps & DENALI_CAP_ZTE_AUTO_ECC)
+ 		denali_dt_read_zte_strap_ecc(denali);
